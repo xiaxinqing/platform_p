@@ -364,6 +364,15 @@ void RegisterPjsipBridge(id<FlutterBinaryMessenger> messenger) {
           ArgumentString(arguments, @"destination"))));
       return;
     }
+    if ([call.method isEqualToString:@"refreshCallSecurity"]) {
+      NSDictionary* arguments =
+          [call.arguments isKindOfClass:[NSDictionary class]]
+              ? static_cast<NSDictionary*>(call.arguments)
+              : @{};
+      result(ResultDictionary(g_service->RefreshCallSecurity(
+          ArgumentInt(arguments, @"callId"))));
+      return;
+    }
     if ([call.method isEqualToString:@"handleNetworkChange"]) {
       result(ResultDictionary(g_service->HandleNetworkChange()));
       return;
@@ -403,6 +412,29 @@ void RegisterPjsipBridge(id<FlutterBinaryMessenger> messenger) {
           ArgumentString(arguments, @"ringtonePath"),
           ArgumentString(arguments, @"ringbackPath"),
           ArgumentString(arguments, @"hangupPath"))));
+      return;
+    }
+    if ([call.method isEqualToString:@"configureCallRecording"]) {
+      NSDictionary* arguments =
+          [call.arguments isKindOfClass:[NSDictionary class]]
+              ? static_cast<NSDictionary*>(call.arguments)
+              : @{};
+      result(ResultDictionary(g_service->ConfigureCallRecording(
+          [arguments[@"enabled"] boolValue],
+          ArgumentString(arguments, @"directory"))));
+      return;
+    }
+    if ([call.method isEqualToString:@"playRecording"]) {
+      NSDictionary* arguments =
+          [call.arguments isKindOfClass:[NSDictionary class]]
+              ? static_cast<NSDictionary*>(call.arguments)
+              : @{};
+      result(ResultDictionary(g_service->PlayRecording(
+          ArgumentString(arguments, @"path"))));
+      return;
+    }
+    if ([call.method isEqualToString:@"stopRecordingPlayback"]) {
+      result(ResultDictionary(g_service->StopRecordingPlayback()));
       return;
     }
     if ([call.method isEqualToString:@"getAudioDeviceState"]) {

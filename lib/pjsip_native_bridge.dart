@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'pjsip_native_models.dart';
@@ -19,6 +20,8 @@ class PjsipNativeBridge {
   static const MethodChannel _channel = MethodChannel('platform_p/pjsip');
   static const String _autoHoldOnIncomingKey =
       'pjsip.auto_hold_on_incoming';
+  static const String _localCallRecordingEnabledKey =
+      'pjsip.local_call_recording_enabled';
 
   late final Future<void> _settingsReady;
   SharedPreferences? _preferences;
@@ -42,6 +45,8 @@ class PjsipNativeBridge {
   PjsipCallEvent? _currentCall;
   final Map<int, PjsipCallEvent> _calls = <int, PjsipCallEvent>{};
   bool _autoHoldOnIncoming = true;
+  bool _localCallRecordingEnabled = false;
+  String? _recordingDirectory;
   final StreamController<PjsipAudioDeviceState> _audioDeviceEvents =
       StreamController<PjsipAudioDeviceState>.broadcast();
   PjsipAudioDeviceState? _currentAudioDevice;
@@ -61,6 +66,8 @@ class PjsipNativeBridge {
   Map<int, PjsipCallEvent> get currentCalls =>
       Map<int, PjsipCallEvent>.unmodifiable(_calls);
   bool get autoHoldOnIncoming => _autoHoldOnIncoming;
+  bool get localCallRecordingEnabled => _localCallRecordingEnabled;
+  String get recordingDirectory => _recordingDirectory ?? '';
   Future<void> get settingsReady => _settingsReady;
   Stream<PjsipAudioDeviceState> get audioDeviceStream =>
       _audioDeviceEvents.stream;
@@ -71,6 +78,7 @@ class PjsipNativeBridge {
       await _settingsReady;
       if (_currentState == PjsipLifecycleState.started) {
         await _syncAutoHoldSetting();
+        await _syncCallRecordingSetting();
         await _syncAudioCuePaths();
         await _refreshAudioDeviceState();
         return const PjsipOperationResult(
@@ -89,6 +97,7 @@ class PjsipNativeBridge {
       final result = await _invoke('initialize');
       if (result.success) {
         await _syncAutoHoldSetting();
+        await _syncCallRecordingSetting();
         await _syncAudioCuePaths();
         await _refreshAudioDeviceState();
       }
@@ -107,6 +116,7 @@ class PjsipNativeBridge {
           return initialization;
         }
         await _syncAutoHoldSetting();
+        await _syncCallRecordingSetting();
         await _syncAudioCuePaths();
         await _refreshAudioDeviceState();
       }
@@ -190,6 +200,9 @@ class PjsipNativeBridge {
         ),
       );
 
+  Future<PjsipOperationResult> refreshCallSecurity(int callId) =>
+      _callControl('refreshCallSecurity', callId);
+
   Future<PjsipOperationResult> handleNetworkChange() =>
       _enqueue(() => _invoke('handleNetworkChange'));
 
@@ -235,15 +248,57 @@ class PjsipNativeBridge {
     });
   }
 
+  Future<PjsipOperationResult> setLocalCallRecordingEnabled(bool enabled) {
+    return _enqueue(() async {
+      await _settingsReady;
+      try {
+        final directory = await _ensureRecordingDirectory();
+        final result = await _invoke(
+          'configureCallRecording',
+          <String, dynamic>{'enabled': enabled, 'directory': directory},
+        );
+        if (result.success) {
+          _localCallRecordingEnabled = enabled;
+          final preferences =
+              _preferences ?? await SharedPreferences.getInstance();
+          _preferences = preferences;
+          await preferences.setBool(_localCallRecordingEnabledKey, enabled);
+        }
+        return result;
+      } catch (error) {
+        throw PjsipBridgeException(
+          code: 'recording_directory',
+          message: '无法创建本地录音目录',
+          details: error,
+        );
+      }
+    });
+  }
+
+  Future<String> ensureRecordingDirectory() => _ensureRecordingDirectory();
+
+  Future<PjsipOperationResult> playRecording(String path) => _enqueue(
+        () => _invoke(
+          'playRecording',
+          <String, dynamic>{'path': path},
+        ),
+      );
+
+  Future<PjsipOperationResult> stopRecordingPlayback() =>
+      _enqueue(() => _invoke('stopRecordingPlayback'));
+
   Future<void> _loadSettings() async {
     try {
       final preferences = await SharedPreferences.getInstance();
       _preferences = preferences;
       _autoHoldOnIncoming =
           preferences.getBool(_autoHoldOnIncomingKey) ?? true;
+      _localCallRecordingEnabled =
+          preferences.getBool(_localCallRecordingEnabledKey) ?? false;
     } catch (error) {
       debugPrint('[Flutter][PJSIP] 读取通话设定失败，使用默认值: $error');
       _autoHoldOnIncoming = true;
+      _localCallRecordingEnabled = false;
     }
   }
 
@@ -252,6 +307,33 @@ class PjsipNativeBridge {
       'setAutoHoldOnIncoming',
       <String, dynamic>{'enabled': _autoHoldOnIncoming},
     );
+  }
+
+  Future<void> _syncCallRecordingSetting() async {
+    try {
+      final directory = await _ensureRecordingDirectory();
+      await _invoke(
+        'configureCallRecording',
+        <String, dynamic>{
+          'enabled': _localCallRecordingEnabled,
+          'directory': directory,
+        },
+      );
+    } catch (error) {
+      debugPrint('[Flutter][PJSIP] 配置本地通话录音失败: $error');
+    }
+  }
+
+  Future<String> _ensureRecordingDirectory() async {
+    final cached = _recordingDirectory;
+    if (cached != null) return cached;
+    final support = await getApplicationSupportDirectory();
+    final directory = Directory(
+      '${support.path}${Platform.pathSeparator}recordings',
+    );
+    await directory.create(recursive: true);
+    _recordingDirectory = directory.path;
+    return directory.path;
   }
 
   Future<void> _syncAudioCuePaths() async {

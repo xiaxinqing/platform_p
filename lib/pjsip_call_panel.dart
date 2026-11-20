@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -20,6 +22,7 @@ class _PjsipCallPanelState extends State<PjsipCallPanel> {
   StreamSubscription<PjsipRegistrationEvent>? registrationSubscription;
   Timer? durationTimer;
   Timer? audioLevelTimer;
+  final Map<int, List<Timer>> securityRefreshTimers = <int, List<Timer>>{};
   final Set<int> busyCallIds = <int>{};
   final Map<int, DateTime> connectedAt = <int, DateTime>{};
   String operationMessage = '注册账号后可拨打号码';
@@ -43,6 +46,7 @@ class _PjsipCallPanelState extends State<PjsipCallPanel> {
         onlineAccounts.isEmpty ? null : onlineAccounts.first.accountId;
     for (final call in widget.bridge.currentCalls.values) {
       if (call.isConnected) connectedAt[call.callId] = DateTime.now();
+      _updateSecurityRefresh(call);
     }
     durationTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted && connectedAt.isNotEmpty) setState(() {});
@@ -53,6 +57,7 @@ class _PjsipCallPanelState extends State<PjsipCallPanel> {
     );
     callSubscription = widget.bridge.callStream.listen((event) {
       if (!mounted) return;
+      _updateSecurityRefresh(event);
       setState(() {
         if (event.isConnected) {
           connectedAt.putIfAbsent(event.callId, DateTime.now);
@@ -77,6 +82,53 @@ class _PjsipCallPanelState extends State<PjsipCallPanel> {
         }
       });
     });
+  }
+
+  void _updateSecurityRefresh(PjsipCallEvent call) {
+    if (call.state == PjsipCallState.disconnected ||
+        call.state == PjsipCallState.idle ||
+        call.securityState == PjsipMediaSecurityState.secure ||
+        call.securityState == PjsipMediaSecurityState.insecure) {
+      _cancelSecurityRefresh(call.callId);
+      return;
+    }
+    final expectsEncryption = call.mediaSecurity == 'dtls' ||
+        call.mediaSecurity == 'sdes' ||
+        call.mediaSecurity == 'srtp';
+    if (call.isConnected &&
+        expectsEncryption &&
+        (call.securityState == PjsipMediaSecurityState.negotiating ||
+            call.securityState == PjsipMediaSecurityState.failed)) {
+      _scheduleSecurityRefresh(call.callId);
+    }
+  }
+
+  void _scheduleSecurityRefresh(int callId) {
+    if (securityRefreshTimers.containsKey(callId)) return;
+    const delays = <Duration>[
+      Duration(seconds: 1),
+      Duration(seconds: 3),
+      Duration(seconds: 8),
+    ];
+    securityRefreshTimers[callId] = delays
+        .map(
+          (delay) => Timer(delay, () async {
+            try {
+              await widget.bridge.refreshCallSecurity(callId);
+            } on PjsipBridgeException {
+              return;
+            }
+          }),
+        )
+        .toList();
+  }
+
+  void _cancelSecurityRefresh(int callId) {
+    final timers = securityRefreshTimers.remove(callId);
+    if (timers == null) return;
+    for (final timer in timers) {
+      timer.cancel();
+    }
   }
 
   Future<void> _dial() async {
@@ -255,6 +307,12 @@ class _PjsipCallPanelState extends State<PjsipCallPanel> {
   void dispose() {
     durationTimer?.cancel();
     audioLevelTimer?.cancel();
+    for (final timers in securityRefreshTimers.values) {
+      for (final timer in timers) {
+        timer.cancel();
+      }
+    }
+    securityRefreshTimers.clear();
     callSubscription?.cancel();
     registrationSubscription?.cancel();
     destinationController.dispose();
@@ -884,6 +942,349 @@ class _LevelSegment extends StatelessWidget {
   }
 }
 
+class _LocalRecordingFile {
+  const _LocalRecordingFile({
+    required this.file,
+    required this.modified,
+    required this.size,
+    required this.duration,
+  });
+
+  final File file;
+  final DateTime modified;
+  final int size;
+  final Duration duration;
+
+  String get name => file.path.split(Platform.pathSeparator).last;
+}
+
+class _LocalRecordingsDialog extends StatefulWidget {
+  const _LocalRecordingsDialog({required this.bridge});
+
+  final PjsipNativeBridge bridge;
+
+  @override
+  State<_LocalRecordingsDialog> createState() =>
+      _LocalRecordingsDialogState();
+}
+
+class _LocalRecordingsDialogState extends State<_LocalRecordingsDialog> {
+  final List<_LocalRecordingFile> recordings = <_LocalRecordingFile>[];
+  StreamSubscription<PjsipCallEvent>? callSubscription;
+  Timer? playbackTimer;
+  String directory = '';
+  String? playingPath;
+  String? message;
+  bool loading = true;
+
+  bool get hasActiveCall =>
+      widget.bridge.currentCalls.values.any((call) => call.isActive);
+
+  @override
+  void initState() {
+    super.initState();
+    callSubscription = widget.bridge.callStream.listen((_) {
+      if (!mounted) return;
+      if (hasActiveCall && playingPath != null) {
+        unawaited(_stopPlayback());
+      } else {
+        setState(() {});
+      }
+    });
+    unawaited(_load());
+  }
+
+  @override
+  void dispose() {
+    playbackTimer?.cancel();
+    callSubscription?.cancel();
+    if (playingPath != null) {
+      unawaited(widget.bridge.stopRecordingPlayback());
+    }
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    if (mounted) setState(() => loading = true);
+    try {
+      directory = await widget.bridge.ensureRecordingDirectory();
+      final found = <_LocalRecordingFile>[];
+      await for (final entity in Directory(directory).list()) {
+        if (entity is! File || !entity.path.toLowerCase().endsWith('.wav')) {
+          continue;
+        }
+        try {
+          final stat = await entity.stat();
+          found.add(
+            _LocalRecordingFile(
+              file: entity,
+              modified: stat.modified,
+              size: stat.size,
+              duration: await _readWavDuration(entity),
+            ),
+          );
+        } on FileSystemException {
+          continue;
+        }
+      }
+      found.sort((a, b) => b.modified.compareTo(a.modified));
+      if (!mounted) return;
+      setState(() {
+        recordings
+          ..clear()
+          ..addAll(found);
+        loading = false;
+        message = null;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        loading = false;
+        message = '读取录音目录失败: $error';
+      });
+    }
+  }
+
+  Future<Duration> _readWavDuration(File file) async {
+    final handle = await file.open();
+    try {
+      final bytes = await handle.read(44);
+      if (bytes.length < 44) return Duration.zero;
+      final data = ByteData.sublistView(Uint8List.fromList(bytes));
+      final byteRate = data.getUint32(28, Endian.little);
+      final dataSize = data.getUint32(40, Endian.little);
+      if (byteRate == 0) return Duration.zero;
+      return Duration(milliseconds: (dataSize * 1000 / byteRate).round());
+    } finally {
+      await handle.close();
+    }
+  }
+
+  Future<void> _togglePlayback(_LocalRecordingFile recording) async {
+    if (playingPath == recording.file.path) {
+      await _stopPlayback();
+      return;
+    }
+    if (hasActiveCall) {
+      setState(() => message = '通话期间不能播放本地录音');
+      return;
+    }
+    await _stopPlayback();
+    try {
+      final result = await widget.bridge.playRecording(recording.file.path);
+      if (!mounted) return;
+      setState(() {
+        playingPath = result.success ? recording.file.path : null;
+        message = result.message;
+      });
+      if (result.success && recording.duration > Duration.zero) {
+        playbackTimer = Timer(
+          recording.duration + const Duration(milliseconds: 300),
+          () => unawaited(_stopPlayback()),
+        );
+      }
+    } on PjsipBridgeException catch (error) {
+      if (mounted) setState(() => message = error.message);
+    }
+  }
+
+  Future<void> _stopPlayback() async {
+    playbackTimer?.cancel();
+    playbackTimer = null;
+    if (playingPath == null) return;
+    try {
+      await widget.bridge.stopRecordingPlayback();
+    } on PjsipBridgeException {
+      // The native player may already have stopped for a new call.
+    }
+    if (mounted) setState(() => playingPath = null);
+  }
+
+  Future<void> _delete(_LocalRecordingFile recording) async {
+    if (hasActiveCall) {
+      setState(() => message = '通话期间不能删除录音文件');
+      return;
+    }
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('删除录音'),
+        content: Text('确定删除 ${recording.name}？'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    if (playingPath == recording.file.path) await _stopPlayback();
+    try {
+      await recording.file.delete();
+      await _load();
+    } on FileSystemException catch (error) {
+      if (mounted) setState(() => message = '删除失败: $error');
+    }
+  }
+
+  Future<void> _openDirectory() async {
+    try {
+      if (Platform.isMacOS) {
+        await Process.start('open', <String>[directory],
+            mode: ProcessStartMode.detached);
+      } else if (Platform.isWindows) {
+        await Process.start('explorer.exe', <String>[directory],
+            mode: ProcessStartMode.detached);
+      } else {
+        await Process.start('xdg-open', <String>[directory],
+            mode: ProcessStartMode.detached);
+      }
+    } catch (error) {
+      if (mounted) setState(() => message = '打开文件夹失败: $error');
+    }
+  }
+
+  String _date(DateTime value) =>
+      '${value.year}-${value.month.toString().padLeft(2, '0')}-'
+      '${value.day.toString().padLeft(2, '0')} '
+      '${value.hour.toString().padLeft(2, '0')}:'
+      '${value.minute.toString().padLeft(2, '0')}';
+
+  String _duration(Duration value) {
+    final minutes = value.inMinutes.toString().padLeft(2, '0');
+    final seconds = value.inSeconds.remainder(60).toString().padLeft(2, '0');
+    return '$minutes:$seconds';
+  }
+
+  String _size(int bytes) {
+    if (bytes >= 1024 * 1024) {
+      return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+    }
+    return '${(bytes / 1024).toStringAsFixed(1)} KB';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Row(
+        children: [
+          Icon(Icons.library_music, size: 21),
+          SizedBox(width: 9),
+          Text('本地录音'),
+        ],
+      ),
+      content: SizedBox(
+        width: 700,
+        height: 460,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    directory.isEmpty ? '正在读取录音目录' : directory,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: Color(0xff687773),
+                    ),
+                  ),
+                ),
+                IconButton(
+                  tooltip: '打开文件夹',
+                  onPressed: directory.isEmpty ? null : _openDirectory,
+                  icon: const Icon(Icons.folder_open),
+                ),
+                IconButton(
+                  tooltip: '刷新',
+                  onPressed: loading ? null : () => unawaited(_load()),
+                  icon: const Icon(Icons.refresh),
+                ),
+              ],
+            ),
+            if (hasActiveCall)
+              const Padding(
+                padding: EdgeInsets.only(bottom: 8),
+                child: Text(
+                  '通话进行中：可以查看列表，但暂时不能播放或删除。',
+                  style: TextStyle(color: Color(0xff9a6700)),
+                ),
+              ),
+            if (message != null)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(
+                  message!,
+                  style: const TextStyle(color: Color(0xff52635f)),
+                ),
+              ),
+            Expanded(
+              child: loading
+                  ? const Center(child: CircularProgressIndicator())
+                  : recordings.isEmpty
+                      ? const Center(child: Text('还没有本地录音'))
+                      : ListView.separated(
+                          itemCount: recordings.length,
+                          separatorBuilder: (_, __) => const Divider(height: 1),
+                          itemBuilder: (context, index) {
+                            final recording = recordings[index];
+                            final playing =
+                                playingPath == recording.file.path;
+                            return ListTile(
+                              leading: IconButton(
+                                tooltip: playing ? '停止' : '播放',
+                                onPressed: hasActiveCall
+                                    ? null
+                                    : () => unawaited(
+                                          _togglePlayback(recording),
+                                        ),
+                                icon: Icon(
+                                  playing
+                                      ? Icons.stop_circle
+                                      : Icons.play_circle,
+                                ),
+                              ),
+                              title: Text(
+                                recording.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              subtitle: Text(
+                                '${_date(recording.modified)}  ·  '
+                                '${_duration(recording.duration)}  ·  '
+                                '${_size(recording.size)}',
+                              ),
+                              trailing: IconButton(
+                                tooltip: '删除',
+                                onPressed: hasActiveCall
+                                    ? null
+                                    : () => unawaited(_delete(recording)),
+                                icon: const Icon(Icons.delete_outline),
+                              ),
+                            );
+                          },
+                        ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('关闭'),
+        ),
+      ],
+    );
+  }
+}
+
 class _CallSettingsDialog extends StatefulWidget {
   const _CallSettingsDialog({required this.bridge});
 
@@ -895,6 +1296,7 @@ class _CallSettingsDialog extends StatefulWidget {
 
 class _CallSettingsDialogState extends State<_CallSettingsDialog> {
   late bool autoHoldOnIncoming;
+  late bool localCallRecordingEnabled;
   StreamSubscription<PjsipAudioDeviceState>? audioDeviceSubscription;
   PjsipAudioDeviceState? audioDevice;
   bool loading = true;
@@ -905,6 +1307,7 @@ class _CallSettingsDialogState extends State<_CallSettingsDialog> {
   void initState() {
     super.initState();
     autoHoldOnIncoming = widget.bridge.autoHoldOnIncoming;
+    localCallRecordingEnabled = widget.bridge.localCallRecordingEnabled;
     audioDevice = widget.bridge.currentAudioDevice;
     audioDeviceSubscription = widget.bridge.audioDeviceStream.listen((event) {
       if (mounted) setState(() => audioDevice = event);
@@ -923,6 +1326,7 @@ class _CallSettingsDialogState extends State<_CallSettingsDialog> {
     if (!mounted) return;
     setState(() {
       autoHoldOnIncoming = widget.bridge.autoHoldOnIncoming;
+      localCallRecordingEnabled = widget.bridge.localCallRecordingEnabled;
       loading = false;
     });
   }
@@ -944,6 +1348,33 @@ class _CallSettingsDialogState extends State<_CallSettingsDialog> {
     } finally {
       if (mounted) setState(() => saving = false);
     }
+  }
+
+  Future<void> _changeLocalRecording(bool enabled) async {
+    setState(() {
+      saving = true;
+      message = null;
+    });
+    try {
+      final result =
+          await widget.bridge.setLocalCallRecordingEnabled(enabled);
+      if (!mounted) return;
+      setState(() {
+        if (result.success) localCallRecordingEnabled = enabled;
+        message = result.message;
+      });
+    } on PjsipBridgeException catch (error) {
+      if (mounted) setState(() => message = error.message);
+    } finally {
+      if (mounted) setState(() => saving = false);
+    }
+  }
+
+  void _showLocalRecordings() {
+    showDialog<void>(
+      context: context,
+      builder: (context) => _LocalRecordingsDialog(bridge: widget.bridge),
+    );
   }
 
   @override
@@ -985,6 +1416,37 @@ class _CallSettingsDialogState extends State<_CallSettingsDialog> {
                       : '已关闭。不会自动发送 SIP Hold，多路音频可能同时接入，请按需手动保持线路。',
                 ),
               ),
+            ),
+            const SizedBox(height: 12),
+            Material(
+              color: const Color(0xffedf4f1),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+                side: const BorderSide(color: Color(0xffc8d9d3)),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: SwitchListTile(
+                value: localCallRecordingEnabled,
+                onChanged: saving || loading
+                    ? null
+                    : (value) => unawaited(_changeLocalRecording(value)),
+                secondary: const Icon(Icons.fiber_manual_record),
+                title: const Text(
+                  '自动保存本地通话录音',
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
+                subtitle: Text(
+                  localCallRecordingEnabled
+                      ? '已开启。通话接通后自动录制双方声音。\n${widget.bridge.recordingDirectory}'
+                      : '已关闭。通话不会在本机生成录音文件。',
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            OutlinedButton.icon(
+              onPressed: _showLocalRecordings,
+              icon: const Icon(Icons.library_music),
+              label: const Text('管理本地录音'),
             ),
             const SizedBox(height: 12),
             _buildAudioDeviceCard(),

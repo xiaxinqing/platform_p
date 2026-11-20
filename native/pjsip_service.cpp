@@ -3,6 +3,7 @@
 #include <pjsua-lib/pjsua.h>
 #include <pjmedia/transport_srtp.h>
 
+#include <chrono>
 #include <cstdio>
 #include <algorithm>
 #include <utility>
@@ -373,6 +374,7 @@ PjsipResult PjsipService::UnregisterAccount(int account_id) {
 PjsipResult PjsipService::MakeCall(const std::string& destination,
                                    int account_id) {
   std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+  StopRecordingPlaybackInternal();
   const auto account_entry = accounts_.find(account_id);
   if (!initialized_ || account_entry == accounts_.end() ||
       !pjsua_acc_is_valid(account_id)) {
@@ -682,6 +684,25 @@ PjsipResult PjsipService::GetAudioLevels(int call_id,
   return {true, "started", PJ_SUCCESS, "Audio levels read", -1, call_id};
 }
 
+PjsipResult PjsipService::RefreshCallSecurity(int call_id) {
+  std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+  if (!initialized_ || !pjsua_call_is_active(call_id)) {
+    return {false, "started", PJ_EINVAL, "Active call required", -1,
+            call_id};
+  }
+  pjsua_call_info info;
+  const pj_status_t status = pjsua_call_get_info(call_id, &info);
+  if (status != PJ_SUCCESS) {
+    return {false, "started", status,
+            "Call security refresh failed: " + StatusDescription(status), -1,
+            call_id};
+  }
+  EmitCall(call_id, info.role == PJSIP_ROLE_UAS,
+           "Call security state refreshed");
+  return {true, "started", PJ_SUCCESS, "Call security state refreshed", -1,
+          call_id};
+}
+
 PjsipResult PjsipService::SetAutoHoldOnIncoming(bool enabled) {
   std::lock_guard<std::mutex> lock(lifecycle_mutex_);
   auto_hold_on_incoming_.store(enabled);
@@ -705,6 +726,81 @@ PjsipResult PjsipService::ConfigureAudioCues(
   RefreshAudioCues();
   return {true, initialized_ ? "started" : "idle", PJ_SUCCESS,
           "PJSIP call sounds configured"};
+}
+
+PjsipResult PjsipService::ConfigureCallRecording(
+    bool enabled,
+    const std::string& directory) {
+  std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+  call_recording_enabled_.store(enabled);
+  {
+    std::lock_guard<std::mutex> recording_lock(recording_mutex_);
+    call_recording_directory_ = directory;
+  }
+  if (!enabled) {
+    StopAllCallRecordings();
+  } else if (initialized_) {
+    pjsua_call_id call_ids[PJSUA_MAX_CALLS];
+    unsigned call_count = PJSUA_MAX_CALLS;
+    if (pjsua_enum_calls(call_ids, &call_count) == PJ_SUCCESS) {
+      for (unsigned index = 0; index < call_count; ++index) {
+        pjsua_call_info info;
+        if (pjsua_call_get_info(call_ids[index], &info) == PJ_SUCCESS) {
+          UpdateCallRecording(
+              call_ids[index],
+              info.media_status == PJSUA_CALL_MEDIA_ACTIVE);
+        }
+      }
+    }
+  }
+  EmitLog(3, enabled ? "Local call recording enabled"
+                     : "Local call recording disabled");
+  return {true, initialized_ ? "started" : "idle", PJ_SUCCESS,
+          enabled ? "已开启本地通话录音" : "已关闭本地通话录音"};
+}
+
+PjsipResult PjsipService::PlayRecording(const std::string& path) {
+  std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+  if (!initialized_ || path.empty()) {
+    return {false, initialized_ ? "started" : "idle", PJ_EINVAL,
+            "录音文件路径无效"};
+  }
+  pjsua_call_id call_ids[PJSUA_MAX_CALLS];
+  unsigned call_count = PJSUA_MAX_CALLS;
+  if (pjsua_enum_calls(call_ids, &call_count) == PJ_SUCCESS &&
+      call_count > 0) {
+    return {false, "started", PJ_EBUSY, "通话期间不能播放本地录音"};
+  }
+
+  StopAllAudioCues();
+  StopRecordingPlaybackInternal();
+  std::lock_guard<std::mutex> recording_lock(recording_mutex_);
+  pj_str_t file_path = pj_str(const_cast<char*>(path.c_str()));
+  pj_status_t status = pjsua_player_create(
+      &file_path, PJMEDIA_FILE_NO_LOOP, &recording_player_id_);
+  if (status != PJ_SUCCESS) {
+    recording_player_id_ = PJSUA_INVALID_ID;
+    return {false, "started", status,
+            "播放录音失败: " + StatusDescription(status)};
+  }
+  const pjsua_conf_port_id port =
+      pjsua_player_get_conf_port(recording_player_id_);
+  status = pjsua_conf_connect(port, 0);
+  if (status != PJ_SUCCESS) {
+    pjsua_player_destroy(recording_player_id_);
+    recording_player_id_ = PJSUA_INVALID_ID;
+    return {false, "started", status,
+            "连接录音播放器失败: " + StatusDescription(status)};
+  }
+  EmitLog(3, "Local recording playback started: " + path);
+  return {true, "started", PJ_SUCCESS, "正在播放本地录音"};
+}
+
+PjsipResult PjsipService::StopRecordingPlayback() {
+  std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+  StopRecordingPlaybackInternal();
+  return {true, initialized_ ? "started" : "idle", PJ_SUCCESS,
+          "本地录音播放已停止"};
 }
 
 PjsipResult PjsipService::RefreshSystemAudioDevices() {
@@ -762,6 +858,8 @@ PjsipResult PjsipService::Shutdown() {
     return {true, "idle", PJ_SUCCESS, "PJSIP is already stopped"};
   }
   EmitStatus("stopping", "Stopping native PJSIP engine");
+  StopRecordingPlaybackInternal();
+  StopAllCallRecordings();
   StopAllAudioCues();
   const pj_status_t status = pjsua_destroy();
   initialized_ = false;
@@ -840,6 +938,7 @@ void PjsipService::IncomingCallCallback(int account_id,
   if (service == nullptr) {
     return;
   }
+  service->StopRecordingPlaybackInternal();
   service->EmitLog(3, "Incoming call received: call=" +
                           std::to_string(call_id) + ", account=" +
                           std::to_string(account_id));
@@ -868,6 +967,7 @@ void PjsipService::CallStateCallback(int call_id, pjsip_event*) {
         expected, PJSUA_INVALID_ID);
     service->HandleCallAudioCueState(call_id,
                                      PJSIP_INV_STATE_DISCONNECTED);
+    service->StopCallRecording(call_id);
     return;
   }
   const bool incoming = info.role == PJSIP_ROLE_UAS;
@@ -877,6 +977,7 @@ void PjsipService::CallStateCallback(int call_id, pjsip_event*) {
     int expected = call_id;
     service->active_audio_call_id_.compare_exchange_strong(
         expected, PJSUA_INVALID_ID);
+    service->StopCallRecording(call_id);
   }
 }
 
@@ -901,6 +1002,8 @@ void PjsipService::CallMediaStateCallback(int call_id) {
   } else {
     service->ConnectCallAudio(call_id, false);
   }
+  service->UpdateCallRecording(
+      call_id, info.media_status == PJSUA_CALL_MEDIA_ACTIVE);
   service->RefreshAudioCues();
   service->EmitCall(call_id, info.role == PJSIP_ROLE_UAS,
                     "Call media state changed");
@@ -912,6 +1015,8 @@ PjsipResult PjsipService::Fail(const std::string& step, int status) {
       StatusDescription(status);
   EmitLog(1, message);
   if (created_) {
+    StopRecordingPlaybackInternal();
+    StopAllCallRecordings();
     StopAllAudioCues();
     pjsua_destroy();
   }
@@ -1108,6 +1213,132 @@ void PjsipService::StopAllAudioCues() {
   hangup_played_call_ids_.clear();
 }
 
+void PjsipService::UpdateCallRecording(int call_id, bool media_active) {
+  if (!call_recording_enabled_.load()) {
+    StopCallRecording(call_id);
+    return;
+  }
+
+  const pjsua_conf_port_id call_port = pjsua_call_get_conf_port(call_id);
+  std::lock_guard<std::mutex> lock(recording_mutex_);
+  auto existing = call_recordings_.find(call_id);
+  if (existing == call_recordings_.end()) {
+    if (!media_active || call_port == PJSUA_INVALID_ID ||
+        call_recording_directory_.empty()) {
+      return;
+    }
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+    CallRecordingRuntime runtime;
+    runtime.path = call_recording_directory_ + "/call_" +
+                   std::to_string(now) + "_" + std::to_string(call_id) +
+                   ".wav";
+    pj_str_t path = pj_str(const_cast<char*>(runtime.path.c_str()));
+    const pj_status_t create_status = pjsua_recorder_create(
+        &path, 0, nullptr, -1, 0, &runtime.recorder_id);
+    if (create_status != PJ_SUCCESS) {
+      EmitLog(2, "Unable to create call recorder: " +
+                     StatusDescription(create_status));
+      return;
+    }
+    runtime.recorder_port =
+        pjsua_recorder_get_conf_port(runtime.recorder_id);
+    runtime.call_port = call_port;
+    const pj_status_t remote_status =
+        pjsua_conf_connect(call_port, runtime.recorder_port);
+    const pj_status_t microphone_status =
+        pjsua_conf_connect(0, runtime.recorder_port);
+    if (remote_status != PJ_SUCCESS || microphone_status != PJ_SUCCESS) {
+      pjsua_recorder_destroy(runtime.recorder_id);
+      EmitLog(2, "Unable to connect call recording audio");
+      return;
+    }
+    runtime.call_connected = true;
+    runtime.microphone_connected = true;
+    const std::string path_copy = runtime.path;
+    call_recordings_.emplace(call_id, std::move(runtime));
+    EmitLog(3, "Local call recording started: call=" +
+                   std::to_string(call_id) + ", file=" + path_copy);
+    return;
+  }
+
+  CallRecordingRuntime& runtime = existing->second;
+  if (!media_active || call_port == PJSUA_INVALID_ID) {
+    if (runtime.call_connected) {
+      pjsua_conf_disconnect(runtime.call_port, runtime.recorder_port);
+      runtime.call_connected = false;
+    }
+    if (runtime.microphone_connected) {
+      pjsua_conf_disconnect(0, runtime.recorder_port);
+      runtime.microphone_connected = false;
+    }
+    return;
+  }
+  if (runtime.call_port != call_port) {
+    if (runtime.call_connected) {
+      pjsua_conf_disconnect(runtime.call_port, runtime.recorder_port);
+    }
+    runtime.call_port = call_port;
+    runtime.call_connected = false;
+  }
+  if (!runtime.call_connected &&
+      pjsua_conf_connect(runtime.call_port, runtime.recorder_port) ==
+          PJ_SUCCESS) {
+    runtime.call_connected = true;
+  }
+  if (!runtime.microphone_connected &&
+      pjsua_conf_connect(0, runtime.recorder_port) == PJ_SUCCESS) {
+    runtime.microphone_connected = true;
+  }
+}
+
+void PjsipService::StopCallRecording(int call_id) {
+  std::lock_guard<std::mutex> lock(recording_mutex_);
+  const auto existing = call_recordings_.find(call_id);
+  if (existing == call_recordings_.end()) {
+    return;
+  }
+  CallRecordingRuntime& runtime = existing->second;
+  if (runtime.call_connected) {
+    pjsua_conf_disconnect(runtime.call_port, runtime.recorder_port);
+  }
+  if (runtime.microphone_connected) {
+    pjsua_conf_disconnect(0, runtime.recorder_port);
+  }
+  pjsua_recorder_destroy(runtime.recorder_id);
+  EmitLog(3, "Local call recording completed: call=" +
+                 std::to_string(call_id) + ", file=" + runtime.path);
+  call_recordings_.erase(existing);
+}
+
+void PjsipService::StopAllCallRecordings() {
+  std::lock_guard<std::mutex> lock(recording_mutex_);
+  for (auto& entry : call_recordings_) {
+    CallRecordingRuntime& runtime = entry.second;
+    if (runtime.call_connected) {
+      pjsua_conf_disconnect(runtime.call_port, runtime.recorder_port);
+    }
+    if (runtime.microphone_connected) {
+      pjsua_conf_disconnect(0, runtime.recorder_port);
+    }
+    pjsua_recorder_destroy(runtime.recorder_id);
+    EmitLog(3, "Local call recording completed: call=" +
+                   std::to_string(entry.first) + ", file=" + runtime.path);
+  }
+  call_recordings_.clear();
+}
+
+void PjsipService::StopRecordingPlaybackInternal() {
+  std::lock_guard<std::mutex> lock(recording_mutex_);
+  if (recording_player_id_ == PJSUA_INVALID_ID) {
+    return;
+  }
+  pjsua_player_destroy(recording_player_id_);
+  recording_player_id_ = PJSUA_INVALID_ID;
+  EmitLog(3, "Local recording playback stopped");
+}
+
 void PjsipService::Emit(const PjsipEvent& event) const {
   EventCallback callback;
   {
@@ -1193,12 +1424,25 @@ void PjsipService::PopulateCallSecurity(const void* call_info,
       account == accounts_.end() ? "none" : account->second.media_security;
   event->signaling_transport =
       account == accounts_.end() ? "" : account->second.transport;
-  event->media_security = configured;
-  const bool encryption_expected = configured == "sdes" || configured == "dtls";
-  event->security_state = encryption_expected ? "negotiating" : "insecure";
+  const bool required_dtls = configured == "dtls_srtp";
+  const bool required_sdes = configured == "sdes_srtp";
+  const bool optional = configured == "optional_dtls_first" ||
+                        configured == "optional_sdes_first";
+  const bool uses_dtls = required_dtls ||
+                         configured == "optional_dtls_first";
+  const bool uses_sdes = required_sdes ||
+                         configured == "optional_sdes_first";
+  const bool encryption_configured = uses_dtls || uses_sdes;
+  const bool encryption_required = required_dtls || required_sdes;
+  event->media_security = required_dtls
+                              ? "dtls"
+                              : required_sdes
+                                    ? "sdes"
+                                    : optional ? "srtp" : "none";
+  event->security_state = encryption_configured ? "negotiating" : "insecure";
 
   if (info.media_status == PJSUA_CALL_MEDIA_ERROR) {
-    if (encryption_expected) {
+    if (encryption_required) {
       event->security_state = "failed";
     }
     return;
@@ -1232,8 +1476,16 @@ void PjsipService::PopulateCallSecurity(const void* call_info,
                                    static_cast<size_t>(suite.slen));
       }
     } else if (info.media_status == PJSUA_CALL_MEDIA_ACTIVE) {
-      event->media_security = "none";
-      event->security_state = encryption_expected ? "failed" : "insecure";
+      if (srtp_info != nullptr && encryption_configured) {
+        event->security_state = "negotiating";
+      } else {
+        if (encryption_required) {
+          event->security_state = "failed";
+        } else {
+          event->media_security = "none";
+          event->security_state = "insecure";
+        }
+      }
     }
     break;
   }

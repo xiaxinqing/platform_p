@@ -256,6 +256,9 @@ static void pjsip_method_call_cb(FlMethodChannel*,
     result = self->pjsip_service->TransferCall(
         argument_int(arguments, "callId"),
         argument_string(arguments, "destination"));
+  } else if (g_strcmp0(method, "refreshCallSecurity") == 0) {
+    result = self->pjsip_service->RefreshCallSecurity(
+        argument_int(arguments, "callId"));
   } else if (g_strcmp0(method, "getAudioLevels") == 0) {
     unsigned microphone_level = 0;
     unsigned remote_level = 0;
@@ -277,6 +280,15 @@ static void pjsip_method_call_cb(FlMethodChannel*,
         argument_string(arguments, "ringtonePath"),
         argument_string(arguments, "ringbackPath"),
         argument_string(arguments, "hangupPath"));
+  } else if (g_strcmp0(method, "configureCallRecording") == 0) {
+    result = self->pjsip_service->ConfigureCallRecording(
+        argument_bool(arguments, "enabled"),
+        argument_string(arguments, "directory"));
+  } else if (g_strcmp0(method, "playRecording") == 0) {
+    result = self->pjsip_service->PlayRecording(
+        argument_string(arguments, "path"));
+  } else if (g_strcmp0(method, "stopRecordingPlayback") == 0) {
+    result = self->pjsip_service->StopRecordingPlayback();
   } else if (g_strcmp0(method, "handleNetworkChange") == 0) {
     result = self->pjsip_service->HandleNetworkChange();
   } else if (g_strcmp0(method, "getAudioDeviceState") == 0) {

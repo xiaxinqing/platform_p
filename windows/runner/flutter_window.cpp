@@ -471,6 +471,11 @@ void FlutterWindow::ConfigurePjsipChannel() {
               call_id, ArgumentString(arguments, "destination"))));
           return;
         }
+        if (call.method_name() == "refreshCallSecurity") {
+          result->Success(PjsipResultValue(
+              pjsip_service_->RefreshCallSecurity(call_id)));
+          return;
+        }
         if (call.method_name() == "getAudioLevels") {
           unsigned microphone_level = 0;
           unsigned remote_level = 0;
@@ -496,6 +501,23 @@ void FlutterWindow::ConfigurePjsipChannel() {
                   ArgumentString(arguments, "ringtonePath"),
                   ArgumentString(arguments, "ringbackPath"),
                   ArgumentString(arguments, "hangupPath"))));
+          return;
+        }
+        if (call.method_name() == "configureCallRecording") {
+          result->Success(PjsipResultValue(
+              pjsip_service_->ConfigureCallRecording(
+                  ArgumentBool(arguments, "enabled"),
+                  ArgumentString(arguments, "directory"))));
+          return;
+        }
+        if (call.method_name() == "playRecording") {
+          result->Success(PjsipResultValue(pjsip_service_->PlayRecording(
+              ArgumentString(arguments, "path"))));
+          return;
+        }
+        if (call.method_name() == "stopRecordingPlayback") {
+          result->Success(PjsipResultValue(
+              pjsip_service_->StopRecordingPlayback()));
           return;
         }
         if (call.method_name() == "handleNetworkChange") {

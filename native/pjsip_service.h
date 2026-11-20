@@ -103,10 +103,15 @@ class PjsipService {
   PjsipResult GetAudioLevels(int call_id,
                               unsigned* microphone_level,
                               unsigned* remote_level);
+  PjsipResult RefreshCallSecurity(int call_id);
   PjsipResult SetAutoHoldOnIncoming(bool enabled);
   PjsipResult ConfigureAudioCues(const std::string& ringtone_path,
                                  const std::string& ringback_path,
                                  const std::string& hangup_path);
+  PjsipResult ConfigureCallRecording(bool enabled,
+                                     const std::string& directory);
+  PjsipResult PlayRecording(const std::string& path);
+  PjsipResult StopRecordingPlayback();
   PjsipResult RefreshSystemAudioDevices();
   PjsipResult HandleNetworkChange();
   PjsipResult Shutdown();
@@ -131,6 +136,10 @@ class PjsipService {
                            int* player_id);
   void StopAudioCueLocked(int* player_id);
   void StopAllAudioCues();
+  void UpdateCallRecording(int call_id, bool media_active);
+  void StopCallRecording(int call_id);
+  void StopAllCallRecordings();
+  void StopRecordingPlaybackInternal();
   void Emit(const PjsipEvent& event) const;
   void EmitLog(int level, const std::string& message) const;
   void EmitStatus(const std::string& state, const std::string& message) const;
@@ -145,6 +154,7 @@ class PjsipService {
   mutable std::mutex lifecycle_mutex_;
   mutable std::mutex callback_mutex_;
   mutable std::mutex audio_cue_mutex_;
+  mutable std::mutex recording_mutex_;
   EventCallback event_callback_;
   bool created_ = false;
   bool initialized_ = false;
@@ -162,6 +172,18 @@ class PjsipService {
   int hangup_player_id_ = -1;
   std::unordered_set<int> connected_call_ids_;
   std::unordered_set<int> hangup_played_call_ids_;
+  struct CallRecordingRuntime {
+    int recorder_id = -1;
+    int recorder_port = -1;
+    int call_port = -1;
+    bool call_connected = false;
+    bool microphone_connected = false;
+    std::string path;
+  };
+  std::atomic<bool> call_recording_enabled_{false};
+  std::string call_recording_directory_;
+  std::unordered_map<int, CallRecordingRuntime> call_recordings_;
+  int recording_player_id_ = -1;
   std::unordered_map<int, PjsipAccountRuntime> accounts_;
   std::vector<std::string> stun_servers_;
 };
