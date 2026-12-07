@@ -3,10 +3,64 @@
 
 #include "../../native/pjsip_service.h"
 
+#include <condition_variable>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <thread>
+#include <pthread.h>
 
 namespace {
 
+// Initialize, use and destroy PJSUA on one OS thread. pj_init registers
+// the initializing thread with PJLIB; a GCD queue can change OS threads.
+class SipWorker {
+ public:
+  SipWorker() : thread_([this] { Run(); }) {}
+
+  void Post(dispatch_block_t action) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      pending_.push_back([action copy]);
+    }
+    ready_.notify_one();
+  }
+
+  ~SipWorker() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stopping_ = true;
+    }
+    ready_.notify_one();
+    thread_.join();
+  }
+
+ private:
+  void Run() {
+    pthread_setname_np("platform_p.sip");
+    for (;;) {
+      @autoreleasepool {
+        dispatch_block_t action;
+        {
+          std::unique_lock<std::mutex> lock(mutex_);
+          ready_.wait(lock, [this] { return stopping_ || !pending_.empty(); });
+          if (pending_.empty()) return;
+          action = pending_.front();
+          pending_.pop_front();
+        }
+        action();
+      }
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable ready_;
+  std::deque<dispatch_block_t> pending_;
+  bool stopping_ = false;
+  std::thread thread_;
+};
+
+std::unique_ptr<SipWorker> g_worker;
 FlutterMethodChannel* g_channel = nil;
 std::unique_ptr<platform_p::PjsipService> g_service;
 
@@ -160,16 +214,16 @@ void ScheduleSystemAudioDeviceRefresh() {
         EmitAudioDeviceState(@"ready", @"音频设备跟随系统设置");
         return;
       }
-      const platform_p::PjsipResult refresh_result =
-          g_service->RefreshSystemAudioDevices();
-      if (!refresh_result.success) {
-        NSLog(@"[PJSIP] Audio device refresh failed: %s",
-              refresh_result.message.c_str());
-        EmitAudioDeviceState(@"error",
-                             NativeString(refresh_result.message));
-      } else {
-        EmitAudioDeviceState(@"ready", @"音频设备已跟随系统切换");
-      }
+      g_worker->Post(^{
+        const auto refresh = g_service->RefreshSystemAudioDevices();
+        NSString* message = refresh.success ? @"音频设备已跟随系统切换"
+                                            : NativeString(refresh.message);
+        dispatch_async(dispatch_get_main_queue(), ^{
+          if (g_audio_device_monitoring) {
+            EmitAudioDeviceState(refresh.success ? @"ready" : @"error", message);
+          }
+        });
+      });
     });
     dispatch_after(
         dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC),
@@ -243,6 +297,7 @@ void RegisterPjsipBridge(id<FlutterBinaryMessenger> messenger) {
 
   g_channel = [FlutterMethodChannel methodChannelWithName:@"platform_p/pjsip"
                                          binaryMessenger:messenger];
+  g_worker = std::make_unique<SipWorker>();
   g_service = std::make_unique<platform_p::PjsipService>();
   g_service->SetEventCallback([](const platform_p::PjsipEvent& event) {
     NSDictionary* payload = EventDictionary(event);
@@ -251,8 +306,8 @@ void RegisterPjsipBridge(id<FlutterBinaryMessenger> messenger) {
     });
   });
 
-  [g_channel setMethodCallHandler:^(FlutterMethodCall* call,
-                                    FlutterResult result) {
+  FlutterMethodCallHandler handleServiceCall = ^(FlutterMethodCall* call,
+                                                 FlutterResult result) {
     if ([call.method isEqualToString:@"initialize"]) {
       result(ResultDictionary(g_service->Initialize()));
       return;
@@ -437,27 +492,44 @@ void RegisterPjsipBridge(id<FlutterBinaryMessenger> messenger) {
       result(ResultDictionary(g_service->StopRecordingPlayback()));
       return;
     }
-    if ([call.method isEqualToString:@"getAudioDeviceState"]) {
-      result(AudioDeviceStateDictionary(@"ready",
-                                        @"音频设备跟随系统设置"));
-      return;
-    }
     if ([call.method isEqualToString:@"shutdown"]) {
       result(ResultDictionary(g_service->Shutdown()));
       return;
     }
     result(FlutterMethodNotImplemented);
+  };
+  [g_channel setMethodCallHandler:^(FlutterMethodCall* call, FlutterResult result) {
+    if ([call.method isEqualToString:@"getAudioDeviceState"]) {
+      result(AudioDeviceStateDictionary(@"ready",
+                                        @"音频设备跟随系统设置"));
+      return;
+    }
+    g_worker->Post(^{
+      handleServiceCall(call, ^(id reply) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+          if (g_channel != nil) result(reply);
+        });
+      });
+    });
   }];
   StartSystemAudioDeviceMonitoring();
 }
 
-void ShutdownPjsipBridge(void) {
+void ShutdownPjsipBridge(dispatch_block_t completion) {
   StopSystemAudioDeviceMonitoring();
-  if (g_service) {
-    g_service->Shutdown();
-    g_service->SetEventCallback(nullptr);
-    g_service.reset();
-  }
   [g_channel setMethodCallHandler:nil];
   g_channel = nil;
+  if (!g_worker) {
+    dispatch_async(dispatch_get_main_queue(), completion);
+    return;
+  }
+  // Drain previously accepted operations before destroying their service.
+  g_worker->Post(^{
+    g_service->SetEventCallback(nullptr);
+    g_service.reset();
+    dispatch_async(dispatch_get_main_queue(), ^{
+      g_worker.reset();
+      completion();
+    });
+  });
 }
